@@ -194,7 +194,13 @@ class DatabaseDriver(context: Context, dbName: String) {
         
         return columnNames
     }
-    fun copyTables(tables: ReadableArray, srcDB: String) {
+
+    class CopyTablesCancelledException(reason: String) : Exception("copyTables cancelled: $reason")
+
+    // `isCancelled` is checked before each table; a cancel rolls the whole copy back.
+    fun copyTables(tables: List<String>, srcDB: String, isCancelled: () -> Boolean = { false }) {
+        if (isCancelled()) throw CopyTablesCancelledException("cancelled before it started")
+
         // Attach the source database
         database.execute("ATTACH DATABASE '${srcDB}' as 'other'")
 
@@ -204,31 +210,30 @@ class DatabaseDriver(context: Context, dbName: String) {
             database.execute("DELETE FROM local_storage WHERE key = '__watermelon_last_pulled_schema_version'")
 
             database.transaction {
-                for (i in 0 until tables.size()) {
-                    tables.getString(i)?.let { table ->
-                        // Get the list of columns in the destination database
-                        val destColumns = getColumnNames(table, database)
+                for (table in tables) {
+                    if (isCancelled()) throw CopyTablesCancelledException("cancelled before table $table")
+                    // Get the list of columns in the destination database
+                    val destColumns = getColumnNames(table, database)
 
-                        // Get the list of columns in the source database
-                        val srcColumns = getColumnNames(table, database, "other")
+                    // Get the list of columns in the source database
+                    val srcColumns = getColumnNames(table, database, "other")
 
-                        // Find the intersection of the column names
-                        val commonColumns = destColumns.intersect(srcColumns)
+                    // Find the intersection of the column names
+                    val commonColumns = destColumns.intersect(srcColumns)
 
-                        if (commonColumns.isNotEmpty()) {
-                            // Escape the common column names for use in SQL query
-                            val escapedColumns = commonColumns.joinToString(", ") { columnName ->
-                                "\"$columnName\""
-                            }
-
-                            // Perform the data import using the escaped common columns
-                            database.execute(
-                                """
-                            INSERT OR IGNORE INTO $table ($escapedColumns)
-                            SELECT $escapedColumns FROM other.$table
-                            """.trimIndent()
-                            )
+                    if (commonColumns.isNotEmpty()) {
+                        // Escape the common column names for use in SQL query
+                        val escapedColumns = commonColumns.joinToString(", ") { columnName ->
+                            "\"$columnName\""
                         }
+
+                        // Perform the data import using the escaped common columns
+                        database.execute(
+                            """
+                        INSERT OR IGNORE INTO $table ($escapedColumns)
+                        SELECT $escapedColumns FROM other.$table
+                        """.trimIndent()
+                        )
                     }
                 }
             }
