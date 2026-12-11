@@ -19,6 +19,11 @@ import com.nozbe.watermelondb.sync.BackgroundSyncScheduler
 import io.requery.android.database.sqlite.SQLiteUpdateHook
 import java.util.Timer
 import java.util.TimerTask
+import java.util.concurrent.ExecutorService
+import java.util.concurrent.Executors
+import java.util.concurrent.RejectedExecutionException
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.collections.ArrayList
 
 class DatabaseBridge(private val reactContext: ReactApplicationContext) :
@@ -49,6 +54,8 @@ class DatabaseBridge(private val reactContext: ReactApplicationContext) :
         private val connectionMetadata: MutableMap<ConnectionTag, ConnectionMetadata> = mutableMapOf()
         
         fun getInstance(): DatabaseBridge? = INSTANCE
+
+        private const val COPY_STOP_TIMEOUT_SECONDS = 5L
         
         private fun setInstance(instance: DatabaseBridge) {
             synchronized(this) {
@@ -73,6 +80,14 @@ class DatabaseBridge(private val reactContext: ReactApplicationContext) :
     }
 
     override fun getName(): String = "DatabaseBridge"
+
+    // Apps read this to know copyTables no longer blocks the native-modules thread that networking shares.
+    override fun getConstants(): Map<String, Any> = mapOf("copyTablesOffModulesThread" to true)
+
+    // A copy runs for tens of seconds; on the shared native-modules thread it stalls every module, HTTP included.
+    private val copyExecutor: ExecutorService =
+        Executors.newSingleThreadExecutor { runnable -> Thread(runnable, "WatermelonDB-copyTables") }
+    private val copyCancelled = AtomicBoolean(false)
 
     private val affectedTables = mutableSetOf<String>()
     private var batchTimer: Timer? = null
@@ -102,6 +117,7 @@ class DatabaseBridge(private val reactContext: ReactApplicationContext) :
         super.invalidate()
         // Clean up resources when module is destroyed
         cleanupCDC()
+        stopCopies()
 
         // Close all database connections to prevent SQLite resource leaks
         connections.forEach { (tag, connection) ->
@@ -115,6 +131,23 @@ class DatabaseBridge(private val reactContext: ReactApplicationContext) :
         }
         connections.clear()
         connectionMetadata.clear()
+    }
+
+    // A copy holds the writer in a transaction, and closing its driver mid-copy would leave the file locked for the
+    // next runtime. A cancelled copy rolls back before its next table, so wait for that (bounded) before closing.
+    private fun stopCopies() {
+        copyCancelled.set(true)
+        copyExecutor.shutdown()
+        try {
+            if (!copyExecutor.awaitTermination(COPY_STOP_TIMEOUT_SECONDS, TimeUnit.SECONDS)) {
+                android.util.Log.w(
+                    "WatermelonDB",
+                    "copyTables still running ${COPY_STOP_TIMEOUT_SECONDS}s after invalidate; closing drivers anyway"
+                )
+            }
+        } catch (e: InterruptedException) {
+            Thread.currentThread().interrupt()
+        }
     }
 
     private fun cleanupCDC() {
@@ -323,8 +356,48 @@ class DatabaseBridge(private val reactContext: ReactApplicationContext) :
         withDriver(tag, promise) { it.count(query) }
 
     @ReactMethod
-    fun copyTables(tag: ConnectionTag, tables: ReadableArray, srcDB: String, promise: Promise) =
-        withDriver(tag, promise) { it.copyTables(tables, srcDB) }
+    fun copyTables(tag: ConnectionTag, tables: ReadableArray, srcDB: String, promise: Promise) {
+        val tableNames = (0 until tables.size()).mapNotNull { tables.getString(it) }
+        copyTablesOffModulesThread(tag, tableNames, srcDB, promise)
+    }
+
+    private fun copyTablesOffModulesThread(
+        tag: ConnectionTag,
+        tableNames: List<String>,
+        srcDB: String,
+        promise: Promise
+    ) {
+        when (val connection = connections[tag]) {
+            null -> promise.reject(
+                "ConnectionNotFound",
+                "No driver with tag $tag available. Connection may not be initialized or was disconnected.",
+                null
+            )
+            is Connection.Waiting ->
+                connection.queue.add { copyTablesOffModulesThread(tag, tableNames, srcDB, promise) }
+            is Connection.Connected -> {
+                val driver = connection.driver
+                try {
+                    copyExecutor.execute { runCopy(driver, tableNames, srcDB, promise) }
+                } catch (e: RejectedExecutionException) {
+                    promise.reject("copyTables", "copyTables cancelled: the database bridge was invalidated", e)
+                }
+            }
+        }
+    }
+
+    // Settles the promise on every path: JS holds all other database calls until the copy settles.
+    private fun runCopy(driver: DatabaseDriver, tableNames: List<String>, srcDB: String, promise: Promise) {
+        Trace.beginSection("DatabaseBridge.copyTables")
+        try {
+            driver.copyTables(tableNames, srcDB) { copyCancelled.get() }
+            promise.resolve(true)
+        } catch (e: Throwable) {
+            promise.reject("copyTables", e)
+        } finally {
+            Trace.endSection()
+        }
+    }
 
     @ReactMethod
     fun batch(tag: ConnectionTag, operations: ReadableArray, promise: Promise) =
